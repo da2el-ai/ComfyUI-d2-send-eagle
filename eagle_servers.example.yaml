@@ -1,0 +1,24 @@
+# eagle_servers.example.yaml
+#
+# Copy this file to eagle_servers.yaml to send images to Eagle running on other machines.
+# このファイルを eagle_servers.yaml にコピーして使います。
+#
+# When eagle_server_url is "auto", the servers below are checked from top to bottom,
+# and images are sent to the first Eagle that responds.
+# If eagle_servers.yaml does not exist, images are sent to localhost as before.
+# eagle_server_url が "auto" のとき、上から順に問い合わせ、応答した Eagle に送信します。
+# eagle_servers.yaml が無い場合は、従来どおり localhost に送信します。
+#
+# eagle_servers.yaml is listed in .gitignore because it may contain API tokens.
+# トークンを含むことがあるため、eagle_servers.yaml は .gitignore に入っています。
+#
+# url:       any address reachable from ComfyUI (LAN IP, Tailscale IP, etc.)
+# token_env: name of an environment variable that holds the API token (takes priority over token)
+# token:     API token written directly
+servers:
+  - name: windows-pc
+    url: http://192.168.1.10:41595
+    token_env: EAGLE_TOKEN_WINDOWS
+  - name: mac
+    url: http://192.168.1.20:41595
+    token: "YOUR_EAGLE_API_TOKEN"
