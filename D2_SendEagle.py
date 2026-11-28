@@ -2,8 +2,11 @@ import json
 import os
 import numpy as np
 import json
-from typing import Dict, Optional, Literal
+import base64
+from pathlib import Path
+from typing import Dict, List, Optional, Literal
 
+import yaml
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 from datetime import datetime
@@ -17,6 +20,17 @@ from .modules.params_extractor import ParamsExtractor
 from .my_types import TNodeParams, TGenInfo, D2_TD2Pipe
 
 FORCE_WRITE_PROMPT = False
+
+# eagle_server_url が "auto" のときに読む送信先の候補
+SERVERS_FILE = Path(__file__).resolve().parent / "eagle_servers.yaml"
+
+MIME_TYPES = {
+    "webp": "image/webp",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+}
+
+LOG_PREFIX = "[D2 Send Eagle]"
 
 
 
@@ -85,6 +99,13 @@ class D2_SendEagle:
                     {"multiline": True},
                 ),
                 "d2_pipe": ("D2_TD2Pipe",),
+                # Eagleの接続先
+                # "auto" なら eagle_servers.yaml から自動判定(ファイルが無ければ localhost)
+                "eagle_server_url": ("STRING", {"default": "auto"}),
+                # eagle_server_url にURLを直接指定したときのポート
+                "eagle_port": ("INT", {"default": 41595, "min": 1, "max": 65535}),
+                # Eagle API トークン
+                "eagle_token": ("STRING", {"default": ""}),
             },
             "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"},
         }
@@ -111,10 +132,16 @@ class D2_SendEagle:
         negative = "",
         preview = True,
         memo_text = "",
+        eagle_server_url = "auto",
+        eagle_port = 41595,
+        eagle_token = "",
         d2_pipe: Optional[D2_TD2Pipe] = None,
         prompt: Optional[Dict] = None,
         extra_pnginfo: Optional[Dict] = None,
     ):
+        # Eagleの送信先を決定(バッチごとに1回)
+        send_to_eagle = self._resolve_eagle_target(eagle_server_url, eagle_port, eagle_token)
+
         self.output_folder, self.subfolder_name = self.get_output_folder()
 
         results = list()
@@ -133,7 +160,7 @@ class D2_SendEagle:
         )
 
         for image in images:
-          results.append(self.create_image_object(image, params, d2_pipe))
+          results.append(self.create_image_object(image, params, d2_pipe, send_to_eagle))
 
         if(preview):
             return {
@@ -145,6 +172,53 @@ class D2_SendEagle:
             "result": (params["positive"], params["negative"], images,)
         }
 
+    # ######################
+    # Eagleの送信先を決める
+    # 送信先があれば True、なければ False(ローカル保存のみ)
+    def _resolve_eagle_target(self, server_url:str, port:int, token:str) -> bool:
+        url = (server_url or "").strip()
+
+        # URLが指定されていればその値を使う
+        if url and url.lower() != "auto":
+            self.eagle_api.set_server_url(url, port, token)
+            return True
+
+        # eagle_servers.yaml が無い(または空)なら従来どおり localhost に送る
+        servers = self._load_servers()
+        if not servers:
+            self.eagle_api.set_server_url("localhost", port, token)
+            return True
+
+        # 候補に問い合わせ、応答したEagleに送る
+        alive = EagleAPI.detect_servers(servers)
+        if not alive:
+            print(f"{LOG_PREFIX} No running Eagle found in {SERVERS_FILE.name}. Images are saved locally only.")
+            return False
+
+        if len(alive) > 1:
+            names = ", ".join(s["name"] for s in alive)
+            print(f"{LOG_PREFIX} Multiple Eagle servers responded ({names}). Sending to the first one: {alive[0]['name']}")
+
+        target = alive[0]
+        self.eagle_api.set_server(target["url"], target["token"])
+        print(f"{LOG_PREFIX} Sending to: {target['name']}")
+        return True
+
+    # ######################
+    # eagle_servers.yaml から送信先の候補を読み込む
+    @staticmethod
+    def _load_servers() -> List[Dict]:
+        if not SERVERS_FILE.exists():
+            return []
+        try:
+            with open(SERVERS_FILE, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            servers = data.get("servers") or []
+            return [s for s in servers if isinstance(s, dict) and s.get("url")]
+        except (OSError, yaml.YAMLError, AttributeError) as e:
+            print(f"{LOG_PREFIX} Failed to load {SERVERS_FILE.name}: {e}")
+            return []
+
     @classmethod
     def get_prompt_value(cls, mode: Literal["positive","negative"], value: Optional[str], d2_pipe: Optional[D2_TD2Pipe]) -> str:
         if value:
@@ -155,7 +229,7 @@ class D2_SendEagle:
 
     # ######################
     # イメージオブジェクトを作成
-    def create_image_object(self, image, params:TNodeParams, d2_pipe:D2_TD2Pipe | None) -> dict:
+    def create_image_object(self, image, params:TNodeParams, d2_pipe:D2_TD2Pipe | None, send_to_eagle:bool = True) -> dict:
         normalized_pixels = 255.0 * image.cpu().numpy()
         img = Image.fromarray(np.clip(normalized_pixels, 0, 255).astype(np.uint8))
 
@@ -172,25 +246,45 @@ class D2_SendEagle:
         # 画像をローカルに保存
         file_name, file_full_path = self.save_image(img, params, gen_info, formated_info)
 
-        # Eagleフォルダが指定されているならフォルダIDを取得
-        folder_id = self.eagle_api.find_or_create_folder(params["eagle_folder"])
-
-        # Eagleに送る情報を作成
-        item = {
-            "path": file_full_path,
-            "name": file_name,
-            "annotation": formated_info,
-            "tags": [],
-        }
-
-        # タグを取得
-        item["tags"] = self.get_tags(params, gen_info)
-
-        _ret = self.eagle_api.add_item_from_path(data=item, folder_id=folder_id)
+        # Eagleに送信
+        if send_to_eagle:
+            self._send_to_eagle(file_name, file_full_path, params, gen_info, formated_info)
 
         return {
             "filename": file_name, "subfolder": self.subfolder_name, "type": self.type
         }
+
+    # ######################
+    # Eagleに画像を送信
+    # 送信に失敗してもワークフローは止めない(画像はローカルに保存済み)
+    def _send_to_eagle(self, file_name:str, file_full_path:str, params:TNodeParams, gen_info:TGenInfo, formated_info:str):
+        try:
+            # Eagleフォルダが指定されているならフォルダIDを取得
+            folder_id = self.eagle_api.find_or_create_folder(params["eagle_folder"])
+
+            # 別マシンのEagleでも受け取れるよう、保存済みファイルを Base64 の data URL で送る
+            with open(file_full_path, "rb") as f:
+                img_str = base64.b64encode(f.read()).decode("utf-8")
+            mime_type = MIME_TYPES.get(params["format"], "image/png")
+
+            # Eagleに送る情報を作成
+            item = {
+                "url": f"data:{mime_type};base64,{img_str}",
+                "name": file_name,
+                "annotation": formated_info,
+                "tags": [],
+            }
+
+            # タグを取得
+            item["tags"] = self.get_tags(params, gen_info)
+
+            ret = self.eagle_api.add_item_from_url(data=item, folder_id=folder_id)
+            if not isinstance(ret, dict) or ret.get("status") != "success":
+                print(f"{LOG_PREFIX} Eagle did not accept the item: {file_name}")
+
+        except Exception as e:
+            print(f"{LOG_PREFIX} Failed to send to Eagle ({type(e).__name__}): {file_name}")
+            print(f"{LOG_PREFIX} Saved locally at: {file_full_path}")
 
     # ######################
     # 登録タグを取得
